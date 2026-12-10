@@ -100,14 +100,49 @@ void GDScriptDocGen::_doctype_from_datatype(const DataType &p_datatype, String &
 				}
 			}
 			if (p_datatype.builtin_type == Variant::DICTIONARY && p_datatype.has_container_element_types()) {
-				String key, value;
-				_doctype_from_datatype(p_datatype.get_container_element_type_or_variant(0), key, r_enum);
-				_doctype_from_datatype(p_datatype.get_container_element_type_or_variant(1), value, r_enum);
+				String key, value, key_enum, value_enum;
+				_doctype_from_datatype(p_datatype.get_container_element_type_or_variant(0), key, key_enum);
+				_doctype_from_datatype(p_datatype.get_container_element_type_or_variant(1), value, value_enum);
 				if (key != "Variant" || value != "Variant") {
 					r_type = "Dictionary[" + key + ", " + value + "]";
+					if (!key_enum.is_empty() || !value_enum.is_empty()) {
+						r_enum = "Dictionary[" + (key_enum.is_empty() ? key : key_enum) + ", " + (value_enum.is_empty() ? value : value_enum) + "]";
+					}
 					return;
 				}
 			}
+
+			if (p_datatype.builtin_type == Variant::SIGNAL && p_datatype.has_signal_signature) {
+				String signal_signature = "Signal[";
+				for (int i = 0; i < p_datatype.callable_params.size(); i++) {
+					String param_type;
+					String param_enum;
+					_doctype_from_datatype(p_datatype.callable_params[i], param_type, param_enum);
+					signal_signature += (i > 0 ? ", " : "") + param_type;
+				}
+				r_type = signal_signature + "]";
+				return;
+			}
+			
+			if (p_datatype.builtin_type == Variant::CALLABLE && p_datatype.has_callable_signature && !p_datatype.callable_return.is_empty()) {
+				String signature = "Callable[";
+				for (int i = 0; i < p_datatype.callable_params.size(); i++) {
+					String param_type;
+					String param_enum;
+					_doctype_from_datatype(p_datatype.callable_params[i], param_type, param_enum);
+					signature += (i > 0 ? ", " : "") + param_type;
+				}
+				signature += "]";
+				String return_type;
+				String return_enum;
+				_doctype_from_datatype(p_datatype.callable_return[0], return_type, return_enum, true);
+				if (return_type != "void") {
+					signature += " -> " + return_type;
+				}
+				r_type = signature;
+				return;
+			}
+			
 			r_type = Variant::get_type_name(p_datatype.builtin_type);
 			return;
 		case DataType::NATIVE:
@@ -371,6 +406,19 @@ void GDScriptDocGen::_generate_docs(GDScript *p_script, const GDP::ClassNode *p_
 
 	doc.script_path = p_script->get_script_path();
 
+	for (const GDP::IdentifierNode* generic : p_class->generic_parameters) {
+		DocData::GenericParamDoc generic_doc;
+		generic_doc.name = generic->name;
+		if (generic->generic_upper_bound != nullptr) {
+			const GDP::DataType& bound = generic->generic_upper_bound->resolved_type;
+			if (/*fuck this codebase*/!(bound.is_variant() && bound.trait_bound_names.is_empty())) {
+				String bound_enum;
+				_doctype_from_datatype(bound, generic_doc.bound, bound_enum);
+			}
+		}
+		doc.generics.push_back(generic_doc);
+	}
+
 	if (p_script->base.is_valid() && p_script->base->is_script_valid()) {
 		// See GH-105926. Evaluate the doc name of the base class instead of using `p_script->base->doc.name`
 		// to avoid load/compile order issues in case of complex circular dependencies.
@@ -381,6 +429,17 @@ void GDScriptDocGen::_generate_docs(GDScript *p_script, const GDP::ClassNode *p_
 
 	doc.brief_description = p_class->doc_data.brief;
 	doc.description = p_class->doc_data.description;
+	if (p_class->attach_to_base.is_set() || !p_class->attach_to_traits.is_empty()) {
+		String attach;
+		if (p_class->attach_to_base.is_set()) {
+			attach = "[code]" + p_class->attach_to_base.to_string() + "[/code]";
+		}
+		for (const StringName &trait_name : p_class->attach_to_traits) {
+			attach += String(attach.is_empty() ? "" : " + ") + "[code]impl " + String(trait_name) + "[/code]";
+		}
+		const String note = "[b]Attaches to:[/b] " + attach;
+		doc.description = doc.description.is_empty() ? note : doc.description + "\n\n" + note;
+	}
 	for (const Pair<String, String> &p : p_class->doc_data.tutorials) {
 		DocData::TutorialDoc td;
 		td.title = p.first;
@@ -437,6 +496,19 @@ void GDScriptDocGen::_generate_docs(GDScript *p_script, const GDP::ClassNode *p_
 				method_doc.deprecated_message = m_func->doc_data.deprecated_message;
 				method_doc.is_experimental = m_func->doc_data.is_experimental;
 				method_doc.experimental_message = m_func->doc_data.experimental_message;
+
+				for (const GDP::IdentifierNode* generic : m_func->generic_parameters) {
+					DocData::GenericParamDoc generic_doc;
+					generic_doc.name = generic->name;
+					if (generic->generic_upper_bound != nullptr) {
+						const GDP::DataType& bound = generic->generic_upper_bound->resolved_type;
+						if (!(bound.is_variant() && bound.trait_bound_names.is_empty())) {
+							String bound_enum;
+							_doctype_from_datatype(bound, generic_doc.bound, bound_enum);
+						}
+					}
+					method_doc.generics.push_back(generic_doc);
+				}
 
 				if (m_func->is_vararg()) {
 					if (!method_doc.qualifiers.is_empty()) {

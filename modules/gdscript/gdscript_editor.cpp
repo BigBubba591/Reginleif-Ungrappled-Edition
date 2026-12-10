@@ -80,6 +80,16 @@ static String _get_indentation() {
 	return "\t";
 }
 
+static String _get_header_terminator() {
+#ifdef TOOLS_ENABLED
+	ProjectSettings* ps = ProjectSettings::get_singleton();
+	if (ps != nullptr && int(ps->get_setting("reginleif/editor/scope_style", 0)) == 1) {
+		return " {";
+	}
+#endif
+	return ":";
+}
+
 Vector<String> GDScriptLanguage::get_comment_delimiters() const {
 	static const Vector<String> delimiters = { "#" };
 	return delimiters;
@@ -184,7 +194,6 @@ bool GDScriptEditorLanguage::validate(const String &p_script, const String &p_pa
 		err = linter.lint();
 	}
 
-#ifdef DEBUG_ENABLED
 	if (r_warnings) {
 		for (const GDScriptWarning &E : parser.get_warnings()) {
 			const GDScriptWarning &warn = E;
@@ -193,12 +202,11 @@ bool GDScriptEditorLanguage::validate(const String &p_script, const String &p_pa
 			w.start_column = warn.start_column;
 			w.end_line = warn.end_line;
 			w.end_column = warn.end_column;
-			w.string_code = GDScriptWarning::get_name_from_code(warn.code);
+			w.string_code = warn.get_name();
 			w.message = warn.get_message();
 			r_warnings->push_back(w);
 		}
 	}
-#endif
 	if (err) {
 		if (r_errors) {
 			for (const GDScriptParser::ParserError &pe : parser.get_errors()) {
@@ -244,7 +252,6 @@ bool GDScriptEditorLanguage::validate(const String &p_script, const String &p_pa
 		}
 	}
 
-#ifdef DEBUG_ENABLED
 	if (r_safe_lines) {
 		const HashSet<int> &unsafe_lines = parser.get_unsafe_lines();
 		for (int i = 1; i <= parser.get_last_line_number(); i++) {
@@ -253,7 +260,6 @@ bool GDScriptEditorLanguage::validate(const String &p_script, const String &p_pa
 			}
 		}
 	}
-#endif
 
 	return true;
 }
@@ -593,8 +599,12 @@ String GDScriptLanguage::make_function(const String &p_class, const String &p_na
 			}
 		}
 	}
-	result += String(")") + (type_hints ? " : void" : "") + ":\n" +
-			_get_indentation() + "pass # Replace with function body.\n";
+	result += String(")") + (type_hints ? " -> void" : "");
+	if (_get_header_terminator() == " {") {
+		result += " {\n" + _get_indentation() + "pass # Replace with function body.\n}\n";
+	} else {
+		result += ":\n" + _get_indentation() + "pass # Replace with function body.\n";
+	}
 
 	return result;
 }
@@ -851,6 +861,249 @@ static String _make_arguments_hint(const MethodInfo &p_info, int p_arg_idx, bool
 	arghint += ")";
 
 	return arghint;
+}
+
+static String _generic_desc_to_string(const GenericTypeDesc& p_desc) {
+	switch (p_desc.kind) {
+		case GenericTypeDesc::GENERIC:
+		case GenericTypeDesc::NATIVE: {
+			return String(p_desc.name);
+		}
+		case GenericTypeDesc::VARIANT_TYPE: {
+			return "Variant";
+		}
+		case GenericTypeDesc::VOID_TYPE: {
+			return "void";
+		}
+		case GenericTypeDesc::BUILTIN: {
+			return Variant::get_type_name(p_desc.builtin);
+		}
+		case GenericTypeDesc::ARRAY: {
+			return "Array[" + (p_desc.elems.size() > 0 ? _generic_desc_to_string(p_desc.elems[0]) : String("Variant")) + "]";
+		}
+		case GenericTypeDesc::DICTIONARY: {
+			return "Dictionary[" + (p_desc.elems.size() > 0 ? _generic_desc_to_string(p_desc.elems[0]) : String("Variant")) + ", " + (p_desc.elems.size() > 1 ? _generic_desc_to_string(p_desc.elems[1]) : String("Variant")) + "]";
+		}
+		case GenericTypeDesc::CALLABLE: {
+			String params;
+			for (int i = 0; i < p_desc.elems.size(); i++) {
+				params += (i > 0 ? String(", ") : String()) + _generic_desc_to_string(p_desc.elems[i]);
+			}
+			return "Callable(" + params + ") -> " + (p_desc.ret.size() > 0 ? _generic_desc_to_string(p_desc.ret[0]) : String("Variant"));
+		}
+		default: {
+			return "Variant";
+		}
+	}
+}
+
+static String _make_native_generic_arguments_hint(const MethodInfo& p_info, const GenericMethodInfo& p_generic, int p_arg_idx) {
+	const int token_count = p_generic.params.size();
+	String arghint;
+
+	if (p_generic.return_type.kind != GenericTypeDesc::UNSET) {
+		arghint += _generic_desc_to_string(p_generic.return_type) + " ";
+	} else if (p_generic.return_param >= 0 && p_generic.return_param < token_count) {
+		arghint += String(p_generic.params[p_generic.return_param]) + " ";
+	} else {
+		arghint += _get_visual_datatype(p_info.return_val, false) + " ";
+	}
+
+	arghint += String(p_info.name) + "::[";
+	for (int i = 0; i < token_count; i++) {
+		arghint += (i > 0 ? String(", ") : String()) + String(p_generic.params[i]);
+		if (i < p_generic.bounds.size() && p_generic.bounds[i] != StringName()) {
+			arghint += ": " + String(p_generic.bounds[i]);
+		}
+	}
+	arghint += "](";
+
+	const int user_arg_count = MAX(0, (int)p_info.arguments.size() - token_count);
+	const int def_args = p_info.arguments.size() - p_info.default_arguments.size();
+	for (int i = 0; i < user_arg_count; i++) {
+		const int native_index = i + token_count;
+		const PropertyInfo& E = p_info.arguments[native_index];
+		if (i > 0) {
+			arghint += ", ";
+		}
+		if (i == p_arg_idx) {
+			arghint += String::chr(0xFFFF);
+		}
+		const bool has_desc = i < p_generic.arg_types.size() && p_generic.arg_types[i].kind != GenericTypeDesc::UNSET;
+		arghint += E.name + ": " + (has_desc ? _generic_desc_to_string(p_generic.arg_types[i]) : _get_visual_datatype(E, true));
+		if (native_index - def_args >= 0) {
+			arghint += String(" = ") + p_info.default_arguments[native_index - def_args].get_construct_string();
+		}
+		if (i == p_arg_idx) {
+			arghint += String::chr(0xFFFF);
+		}
+	}
+
+	if (p_info.flags & METHOD_FLAG_VARARG) {
+		if (user_arg_count > 0) {
+			arghint += ", ";
+		}
+		if (p_arg_idx >= user_arg_count) {
+			arghint += String::chr(0xFFFF);
+		}
+		arghint += "...args: Array";
+		if (p_arg_idx >= user_arg_count) {
+			arghint += String::chr(0xFFFF);
+		}
+	}
+
+	arghint += ")";
+	return arghint;
+}
+
+static String _make_callable_arguments_hint(const GDScriptParser::DataType* p_type, int p_arg_idx, const StringName &p_method) {
+	String arghint;
+	const GDScriptParser::DataType* return_type = &p_type->callable_return[0];
+	if (GDScriptAnalyzer::typed_callable_invoke_returns_void(p_method) || (return_type->kind == GDScriptParser::DataType::BUILTIN && return_type->builtin_type == Variant::NIL)) {
+		arghint = "void ";
+	} else {
+		arghint = return_type->to_string() + " ";
+	}
+	arghint += String(p_method) + "(";
+	for (int i = 0; i < p_type->callable_params.size(); i++) {
+		if (i > 0) {
+			arghint += ", ";
+		}
+		if (i == p_arg_idx) {
+			arghint += String::chr(0xFFFF);
+		}
+		arghint += vformat("arg%d: ", i) + p_type->callable_params[i].to_string();
+		if (i == p_arg_idx) {
+			arghint += String::chr(0xFFFF);
+		}
+	}
+	arghint += ")";
+	return arghint;
+}
+
+static String _make_callable_bind_arguments_hint(const GDScriptParser::DataType* p_type, int p_arg_idx, int p_arg_count) {
+	const int param_count = p_type->callable_params.size();
+	const int bound_count = MIN(MAX(p_arg_count, p_arg_idx + 1), param_count);
+
+	String result = "Callable[";
+	for (int i = 0; i < param_count - bound_count; i++) {
+		result += (i > 0 ? String(", ") : String()) + p_type->callable_params[i].to_string();
+	}
+	result += "]";
+	const GDScriptParser::DataType* return_type = &p_type->callable_return[0];
+	if (!(return_type->kind == GDScriptParser::DataType::BUILTIN && return_type->builtin_type == Variant::NIL)) {
+		result += " -> " + return_type->to_string();
+	}
+
+	String arghint = result + " bind(";
+	for (int i = 0; i < bound_count; i++) {
+		if (i > 0) {
+			arghint += ", ";
+		}
+		if (i == p_arg_idx) {
+			arghint += String::chr(0xFFFF);
+		}
+		const int param_index = param_count - bound_count + i;
+		arghint += vformat("arg%d: ", param_index) + p_type->callable_params[param_index].to_string();
+		if (i == p_arg_idx) {
+			arghint += String::chr(0xFFFF);
+		}
+	}
+	arghint += ")";
+	return arghint;
+}
+
+static String _make_signal_emit_arguments_hint(const GDScriptParser::DataType* p_type, int p_arg_idx) {
+	String arghint = "void emit(";
+	for (int i = 0; i < p_type->callable_params.size(); i++) {
+		if (i > 0) {
+			arghint += ", ";
+		}
+		if (i == p_arg_idx) {
+			arghint += String::chr(0xFFFF);
+		}
+		arghint += vformat("arg%d: ", i) + p_type->callable_params[i].to_string();
+		if (i == p_arg_idx) {
+			arghint += String::chr(0xFFFF);
+		}
+	}
+	arghint += ")";
+	return arghint;
+}
+
+static String _make_signal_connect_arguments_hint(const GDScriptParser::DataType* p_type, int p_arg_idx) {
+	String handler = "Callable[";
+	for (int i = 0; i < p_type->callable_params.size(); i++) {
+		handler += (i > 0 ? String(", ") : String()) + p_type->callable_params[i].to_string();
+	}
+	handler += "]";
+
+	String arghint = "int connect(";
+	if (p_arg_idx == 0) {
+		arghint += String::chr(0xFFFF);
+	}
+	arghint += "callable: " + handler;
+	if (p_arg_idx == 0) {
+		arghint += String::chr(0xFFFF);
+	}
+	arghint += ", ";
+	if (p_arg_idx == 1) {
+		arghint += String::chr(0xFFFF);
+	}
+	arghint += "flags: int = 0";
+	if (p_arg_idx == 1) {
+		arghint += String::chr(0xFFFF);
+	}
+	return arghint + ")";
+}
+
+static void _fill_typed_signal_lookup(const GDScriptParser::DataType* p_type, const String& p_symbol, EditorLanguage::LookupResult& r_result) {
+	r_result.method_arguments.clear();
+	r_result.method_is_vararg = false;
+
+	///fuckass hacky hardcoded slop :sob:
+
+	if (p_symbol == "emit") {
+		for (int i = 0; i < p_type->callable_params.size(); i++) {
+			Dictionary arg;
+			arg["name"] = vformat("arg%d", i);
+			arg["type"] = p_type->callable_params[i].to_string();
+			arg["default"] = String();
+			r_result.method_arguments.push_back(arg);
+		}
+		r_result.doc_type = "void";
+		r_result.description = "Emits this signal with its typed arguments.";
+		return;
+	}
+
+	if (p_symbol == "connect") {
+		GDScriptParser::DataType handler_type;
+		handler_type.kind = GDScriptParser::DataType::BUILTIN;
+		handler_type.builtin_type = Variant::CALLABLE;
+		handler_type.type_source = GDScriptParser::DataType::ANNOTATED_EXPLICIT;
+		handler_type.has_callable_signature = true;
+		handler_type.callable_params = p_type->callable_params;
+		GDScriptParser::DataType void_return;
+		void_return.kind = GDScriptParser::DataType::BUILTIN;
+		void_return.builtin_type = Variant::NIL;
+		void_return.type_source = GDScriptParser::DataType::ANNOTATED_EXPLICIT;
+		handler_type.callable_return.push_back(void_return);
+
+		Dictionary callable_arg;
+		callable_arg["name"] = "callable";
+		callable_arg["type"] = handler_type.to_string();
+		callable_arg["default"] = String();
+		r_result.method_arguments.push_back(callable_arg);
+
+		Dictionary flags_arg;
+		flags_arg["name"] = "flags";
+		flags_arg["type"] = "int";
+		flags_arg["default"] = "0";
+		r_result.method_arguments.push_back(flags_arg);
+
+		r_result.doc_type = "int";
+		r_result.description = "Connects this signal to a callable whose signature must match this signal's typed arguments.";
+	}
 }
 
 static String _make_arguments_hint(const GDScriptParser::FunctionNode *p_function, uint32_t p_arg_idx, bool p_just_args = false) {
@@ -1271,7 +1524,7 @@ static void _add_trait_method_completion_from_node(const GDScriptParser::Functio
 			method_hint += " -> " + ret_type.to_string();
 		}
 	}
-	method_hint += ":";
+	method_hint += _get_header_terminator();
 
 	EditorLanguage::CompletionOption option(method_hint, EditorLanguage::CompletionKind::FUNCTION);
 	r_result.insert(method_name.string(), option);
@@ -1318,7 +1571,7 @@ static void _add_trait_method_completion_from_snapshot(const StringName& p_metho
 			method_hint += " -> " + snapshot_return_type.to_string();
 		}
 	}
-	method_hint += ":";
+	method_hint += _get_header_terminator();
 
 	EditorLanguage::CompletionOption option(method_hint, EditorLanguage::CompletionKind::FUNCTION);
 	r_result.insert(p_method_name.string(), option);
@@ -1379,7 +1632,7 @@ static void _list_impl_body_default_overrides_from_index(const GDScriptParser::I
 		if (p_type_hints && sig.return_type.kind != RGIndex::TypeRef::VARIANT) {
 			hint += " -> " + _type_ref_to_hint(sig.return_type);
 		}
-		hint += ":";
+		hint += _get_header_terminator();
 
 		EditorLanguage::CompletionOption option(hint, EditorLanguage::CompletionKind::FUNCTION);
 		r_result.insert(method_name.string(), option);
@@ -1841,7 +2094,7 @@ static void _find_trait_attribute_methods_in_base(const GDScriptParser::DataType
 		default:
 			break;
 	}
-	
+
 	GDScriptParser::DataType walk_type = p_base_type;
 	while (true) {
 		const RGIndex::TypeKey walk_key = RGIndex::type_key_from_datatype(walk_type);
@@ -2142,7 +2395,8 @@ static void _find_identifiers_in_base(const GDScriptCompletionIdentifier &p_base
 				}
 
 				int location = EditorLanguage::CompletionLocation::OTHER;
-				const String builtin_detail = base_type.kind == GDScriptParser::DataType::ENUM ? base_type.to_string() : Variant::get_type_name(base_type.builtin_type);
+				const bool detail_uses_full_type = base_type.kind == GDScriptParser::DataType::ENUM || (base_type.builtin_type == Variant::CALLABLE && base_type.has_callable_signature) || (base_type.builtin_type == Variant::SIGNAL && base_type.has_signal_signature);
+				const String builtin_detail = detail_uses_full_type ? base_type.to_string() : Variant::get_type_name(base_type.builtin_type);
 
 				if (!p_only_functions) {
 					List<PropertyInfo> members;
@@ -2410,6 +2664,22 @@ static GDScriptCompletionIdentifier _type_from_property(const PropertyInfo &p_pr
 	return ci;
 }
 
+static GDScriptCompletionIdentifier _signal_type_from_method_info(const MethodInfo& p_method) {
+	GDScriptCompletionIdentifier ci;
+	ci.type.kind = GDScriptParser::DataType::BUILTIN;
+	ci.type.builtin_type = Variant::SIGNAL;
+	ci.type.type_source = GDScriptParser::DataType::ANNOTATED_EXPLICIT;
+	ci.type.is_constant = true;
+	ci.type.method_info = p_method;
+	ci.type.has_signal_signature = true;
+	for (const PropertyInfo& argument : p_method.arguments) {
+		GDScriptParser::DataType param_type = _type_from_property(argument).type;
+		param_type.is_constant = false;
+		ci.type.callable_params.push_back(param_type);
+	}
+	return ci;
+}
+
 static GDScriptCompletionIdentifier _callable_type_from_method_info(const MethodInfo &p_method) {
 	GDScriptCompletionIdentifier ci;
 	ci.type.kind = GDScriptParser::DataType::BUILTIN;
@@ -2417,6 +2687,35 @@ static GDScriptCompletionIdentifier _callable_type_from_method_info(const Method
 	ci.type.type_source = GDScriptParser::DataType::ANNOTATED_EXPLICIT;
 	ci.type.is_constant = true;
 	ci.type.method_info = p_method;
+	return ci;
+}
+
+static GDScriptCompletionIdentifier _callable_type_from_function(const GDScriptParser::FunctionNode* p_function) {
+	GDScriptCompletionIdentifier ci = _callable_type_from_method_info(p_function->info);
+
+	if (p_function->is_vararg() || p_function->has_generic_parameters()) {
+		return ci;
+	}
+
+	ci.type.has_callable_signature = true;
+	ci.type.callable_default_count = p_function->default_arg_values.size();
+	for (const GDScriptParser::ParameterNode* param : p_function->parameters) {
+		GDScriptParser::DataType param_type = param->type_constraint;
+		if (!param_type.is_set() || param_type.has_no_type()) {
+			param_type = GDScriptParser::DataType::get_variant_type();
+		}
+		param_type.is_constant = false;
+		ci.type.callable_params.push_back(param_type);
+	}
+
+	GDScriptParser::DataType return_type = p_function->return_type_constraint;
+	if (!return_type.is_set() || return_type.has_no_type() || return_type.is_variant()) {
+		return_type = GDScriptParser::DataType::get_variant_type();
+	} else if (!return_type.is_hard_type()) {
+		return_type.type_source = GDScriptParser::DataType::ANNOTATED_INFERRED;
+	}
+	return_type.is_constant = false;
+	ci.type.callable_return.push_back(return_type);
 	return ci;
 }
 
@@ -2772,6 +3071,15 @@ static bool _guess_expression_type(GDScriptParser::CompletionContext &p_context,
 
 				// Apply additional behavior aware inference that the analyzer can't do.
 				if (base.type.is_set()) {
+					if (callee_type == GDScriptParser::Node::IDENTIFIER && !call->is_super && call->function_name == SNAME("get_parent") && call->arguments.is_empty() && p_context.current_class != nullptr && !GDScriptAnalyzer::is_component_class(p_context.current_class)) {
+						GDScriptParser::DataType attached;
+						if (GDScriptAnalyzer::make_component_host_type(p_context.current_class, attached)) {
+							r_type.type = attached;
+							found = true;
+							break;
+						}
+					}
+
 					// Maintain type for duplicate methods.
 					if (call->function_name == SNAME("duplicate")) {
 						if (base.type.builtin_type == Variant::OBJECT && (ClassDB::is_parent_class(base.type.native_type, SNAME("Resource")) || ClassDB::is_parent_class(base.type.native_type, SNAME("Node")))) {
@@ -3244,7 +3552,8 @@ static bool _guess_identifier_type(GDScriptParser::CompletionContext &p_context,
 		c.current_line = last_assign_line;
 		GDScriptCompletionIdentifier assigned_type;
 		if (_guess_expression_type(c, last_assigned_expression, assigned_type)) {
-			if (id_type.type.is_set() && (assigned_type.type.kind == GDScriptParser::DataType::VARIANT || (assigned_type.type.is_set() && !GDScriptAnalyzer::check_type_compatibility(id_type.type, assigned_type.type)))) {
+			const bool assigned_loses_callable_signature = id_type.type.is_set() && id_type.type.is_hard_type() && id_type.type.kind == GDScriptParser::DataType::BUILTIN && id_type.type.builtin_type == Variant::CALLABLE && id_type.type.has_callable_signature && assigned_type.type.kind == GDScriptParser::DataType::BUILTIN && assigned_type.type.builtin_type == Variant::CALLABLE && !assigned_type.type.has_callable_signature;
+			if (id_type.type.is_set() && (assigned_type.type.kind == GDScriptParser::DataType::VARIANT || assigned_loses_callable_signature || (assigned_type.type.is_set() && !GDScriptAnalyzer::check_type_compatibility(id_type.type, assigned_type.type)))) {
 				// The assigned type is incompatible. The annotated type takes priority.
 				r_type = id_type;
 				r_type.assigned_expression = last_assigned_expression;
@@ -3369,6 +3678,15 @@ static bool _guess_identifier_type_from_base(GDScriptParser::CompletionContext &
 
 	GDScriptParser::DataType base_type = p_base.type;
 	bool is_static = base_type.is_meta_type;
+
+	if (p_identifier == SNAME("host") && base_type.kind == GDScriptParser::DataType::CLASS && base_type.class_type != nullptr && !is_static && GDScriptAnalyzer::is_component_class(base_type.class_type)) {
+		GDScriptParser::DataType host_type;
+		if (GDScriptAnalyzer::make_component_host_type(base_type.class_type, host_type)) {
+			r_type.type = host_type;
+			return true;
+		}
+	}
+
 	while (base_type.is_set()) {
 		switch (base_type.kind) {
 			case GDScriptParser::DataType::CLASS:
@@ -3428,6 +3746,10 @@ static bool _guess_identifier_type_from_base(GDScriptParser::CompletionContext &
 							r_type = _type_from_variant(member.enum_value.value, p_context);
 							return true;
 						case GDScriptParser::ClassNode::Member::SIGNAL:
+							if (member.signal->signal_type.is_set() && member.signal->signal_type.has_signal_signature) {
+								r_type.type = member.signal->signal_type;
+								return true;
+							}
 							r_type.type.type_source = GDScriptParser::DataType::ANNOTATED_EXPLICIT;
 							r_type.type.kind = GDScriptParser::DataType::BUILTIN;
 							r_type.type.builtin_type = Variant::SIGNAL;
@@ -3437,7 +3759,7 @@ static bool _guess_identifier_type_from_base(GDScriptParser::CompletionContext &
 							if (is_static && !member.function->is_static) {
 								return false;
 							}
-							r_type = _callable_type_from_method_info(member.function->info);
+							r_type = _callable_type_from_function(member.function);
 							return true;
 						case GDScriptParser::ClassNode::Member::CLASS:
 							r_type.type.type_source = GDScriptParser::DataType::ANNOTATED_EXPLICIT;
@@ -3521,6 +3843,12 @@ static bool _guess_identifier_type_from_base(GDScriptParser::CompletionContext &
 				MethodInfo method;
 				if (ClassDB::get_method_info(class_name, p_identifier, &method)) {
 					r_type = _callable_type_from_method_info(method);
+					return true;
+				}
+
+				MethodInfo signal_info;
+				if (ClassDB::get_signal(class_name, p_identifier, &signal_info)) {
+					r_type = _signal_type_from_method_info(signal_info);
 					return true;
 				}
 
@@ -3883,6 +4211,20 @@ static void _find_enumeration_candidates(GDScriptParser::CompletionContext &p_co
 }
 
 static String _type_ref_to_hint(const RGIndex::TypeRef& p_type) {
+
+	if (p_type.callable_signature && !p_type.args.is_empty()) {
+		String signature = "Callable[";
+		for (int i = 0; i < p_type.args.size() - 1; i++) {
+			signature += (i > 0 ? String(", ") : String()) + _type_ref_to_hint(p_type.args[i]);
+		}
+		signature += "]";
+		const RGIndex::TypeRef& return_ref = p_type.args[p_type.args.size() - 1];
+		if (return_ref.kind != RGIndex::TypeRef::VOID_TYPE) {
+			signature += " -> " + _type_ref_to_hint(return_ref);
+		}
+		return signature;
+	}
+
 	String s = p_type.kind == RGIndex::TypeRef::GENERIC_PARAM ? String(p_type.name) : p_type.debug_string();
 	if (!p_type.args.is_empty()) {
 		s += "[";
@@ -4044,6 +4386,8 @@ static void _list_call_arguments_core(GDScriptParser::CompletionContext& p_conte
 
 				MethodInfo info;
 				uint32_t method_args = 0;
+				const GenericMethodInfo* native_generic_hint = GenericMethods::find(class_name, method);
+				const uint32_t native_argidx = p_argidx + (native_generic_hint != nullptr ? native_generic_hint->params.size() : 0);
 
 				if (ClassDB::get_method_info(class_name, method, &info)) {
 					method_args = info.arguments.size();
@@ -4051,9 +4395,9 @@ static void _list_call_arguments_core(GDScriptParser::CompletionContext& p_conte
 						Object *obj = base.operator Object *();
 						if (obj) {
 							List<String> options;
-							obj->get_argument_options(method, p_argidx, &options);
+							obj->get_argument_options(method, native_argidx, &options);
 							const GDScriptParser::Node *existing_node = p_call->arguments.size() > p_argidx ? p_call->arguments[p_argidx] : nullptr;
-							const Variant::Type expected_type = info.arguments.size() > p_argidx ? info.arguments[p_argidx].type : Variant::NIL;
+							const Variant::Type expected_type = info.arguments.size() > native_argidx ? info.arguments[native_argidx].type : Variant::NIL;
 							for (String &opt : options) {
 								if (opt.is_quoted()) {
 									EditorLanguage::CompletionOption option = _calculate_string_insertion(existing_node, opt.unquote(), expected_type);
@@ -4063,14 +4407,14 @@ static void _list_call_arguments_core(GDScriptParser::CompletionContext& p_conte
 						}
 					}
 
-					if (p_argidx < method_args) {
-						const PropertyInfo &arg_info = info.arguments[p_argidx];
+					if (native_argidx < method_args) {
+						const PropertyInfo &arg_info = info.arguments[native_argidx];
 						if (arg_info.usage & (PROPERTY_USAGE_CLASS_IS_ENUM | PROPERTY_USAGE_CLASS_IS_BITFIELD)) {
 							_find_enumeration_candidates(p_context, arg_info.class_name, r_result);
 						}
 					}
 
-					r_arghint = _make_arguments_hint(info, p_argidx);
+					r_arghint = native_generic_hint != nullptr ? _make_native_generic_arguments_hint(info, *native_generic_hint, p_argidx) : _make_arguments_hint(info, p_argidx);
 				}
 
 				if (p_argidx == 1 && p_call && ClassDB::is_parent_class(class_name, SNAME("Tween")) && method == SNAME("tween_property")) {
@@ -4192,6 +4536,27 @@ static void _list_call_arguments_core(GDScriptParser::CompletionContext& p_conte
 					Callable::CallError err;
 					Variant::construct(base_type.builtin_type, base, nullptr, 0, err);
 					if (err.error != Callable::CallError::CALL_OK) {
+						return;
+					}
+				}
+
+				if (base_type.builtin_type == Variant::SIGNAL && base_type.has_signal_signature && !base_type.is_meta_type && method == SNAME("emit")) {
+					r_arghint = _make_signal_emit_arguments_hint(&base_type, p_argidx);
+					return;
+				}
+
+				if (base_type.builtin_type == Variant::SIGNAL && base_type.has_signal_signature && !base_type.is_meta_type && method == SNAME("connect")) {
+					r_arghint = _make_signal_connect_arguments_hint(&base_type, p_argidx);
+					return;
+				}
+
+				if (base_type.builtin_type == Variant::CALLABLE && base_type.has_callable_signature && !base_type.callable_return.is_empty() && !base_type.is_meta_type) {
+					if (GDScriptAnalyzer::is_typed_callable_invoke_method(method)) {
+						r_arghint = _make_callable_arguments_hint(&base_type, p_argidx, method);
+						return;
+					}
+					if (method == SNAME("bind")) {
+						r_arghint = _make_callable_bind_arguments_hint(&base_type, p_argidx, p_call->arguments.size());
 						return;
 					}
 				}
@@ -4461,7 +4826,12 @@ static void _find_call_arguments(GDScriptParser::CompletionContext &p_context, c
 				break;
 			}
 			const GDScriptParser::AnnotationNode *annotation = static_cast<const GDScriptParser::AnnotationNode *>(completion_context.node);
-			_find_annotation_arguments(annotation, completion_context.current_argument, quote_style, options, r_call_hint);
+			if (annotation->name == SNAME("@attach_to")) {
+				_list_available_types(false, completion_context, options);
+				r_call_hint = "@attach_to(Class, impl Trait, ...)";
+			} else {
+				_find_annotation_arguments(annotation, completion_context.current_argument, quote_style, options, r_call_hint);
+			}
 			r_forced = true;
 		} break;
 		case GDScriptParser::COMPLETION_BUILT_IN_TYPE_CONSTANT_OR_STATIC_METHOD: {
@@ -4741,7 +5111,7 @@ static void _find_call_arguments(GDScriptParser::CompletionContext &p_context, c
 							}
 
 							String display_name = member.function->identifier->name;
-							display_name += member.function->signature + ":";
+							display_name += member.function->signature + _get_header_terminator();
 							EditorLanguage::CompletionOption option(display_name, EditorLanguage::CompletionKind::FUNCTION);
 							options.insert(member.function->identifier->name, option); // Insert name instead of display to track duplicates.
 						}
@@ -4815,7 +5185,7 @@ static void _find_call_arguments(GDScriptParser::CompletionContext &p_context, c
 				if (type_hints) {
 					method_hint += " : " + _get_visual_datatype(mi.return_val, false, class_name);
 				}
-				method_hint += " \n{\n\n}";
+				method_hint += _get_header_terminator();
 
 				EditorLanguage::CompletionOption option(method_hint, EditorLanguage::CompletionKind::FUNCTION);
 				options.insert(option.display, option);
@@ -4948,6 +5318,36 @@ void GDScriptEditorLanguage::format_code(String &r_code, uint32_t p_from_line, u
 	}
 
 	r_code = String("\n").join(lines);
+}
+
+static void _fill_typed_callable_lookup(const GDScriptParser::DataType* p_type, const String& p_symbol, EditorLanguage::LookupResult& r_result) {
+	const StringName symbol = p_symbol;
+	const bool is_invoke = GDScriptAnalyzer::is_typed_callable_invoke_method(symbol);
+	const bool is_bind = symbol == SNAME("bind");
+	if (!is_invoke && !is_bind) {
+		return;
+	}
+
+	const GDScriptParser::DataType* return_type = &p_type->callable_return[0];
+	const bool returns_void = GDScriptAnalyzer::typed_callable_invoke_returns_void(symbol) || (return_type->kind == GDScriptParser::DataType::BUILTIN && return_type->builtin_type == Variant::NIL);
+
+	r_result.method_arguments.clear();
+	r_result.method_is_vararg = false;
+	for (int i = 0; i < p_type->callable_params.size(); i++) {
+		Dictionary arg;
+		arg["name"] = vformat("arg%d", i);
+		arg["type"] = p_type->callable_params[i].to_string();
+		arg["default"] = is_bind ? String(U"\u2026") : String();
+		r_result.method_arguments.push_back(arg);
+	}
+
+	if (is_invoke) {
+		r_result.doc_type = returns_void ? String("void") : return_type->to_string();
+		r_result.description = symbol == SNAME("call_deferred") ? "Calls this callable with its typed arguments at the end of the current frame." : "Calls this callable with its typed arguments.";
+	} else {
+		r_result.doc_type = "Callable";
+		r_result.description = "Binds the trailing arguments and returns a callable with the remaining signature.";
+	}
 }
 
 static Error _lookup_symbol_from_base(const GDScriptParser::DataType &p_base, const String &p_symbol, EditorLanguage::LookupResult &r_result) {
@@ -5208,6 +5608,13 @@ static Error _lookup_symbol_from_base(const GDScriptParser::DataType &p_base, co
 						r_result.class_member = p_symbol;
 						return OK;
 					}
+				}
+
+				if (base_type.builtin_type == Variant::CALLABLE && base_type.has_callable_signature && !base_type.callable_return.is_empty() && !base_type.is_meta_type && Variant::has_builtin_method(base_type.builtin_type, p_symbol)) {
+					_fill_typed_callable_lookup(&base_type, p_symbol, r_result);
+				}
+				if (base_type.builtin_type == Variant::SIGNAL && base_type.has_signal_signature && !base_type.is_meta_type) {
+					_fill_typed_signal_lookup(&base_type, p_symbol, r_result);
 				}
 
 				if (Variant::has_builtin_method(base_type.builtin_type, p_symbol)) {

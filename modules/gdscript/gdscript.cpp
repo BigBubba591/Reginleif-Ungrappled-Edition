@@ -44,9 +44,11 @@
 #include "core/object/callable_mp.h"
 #include "core/object/class_db.h"
 #include "core/templates/rb_set.h"
+#include "scene/main/attach_rules.h"
 
 #ifdef TOOLS_ENABLED
 #include "editor/gdscript_docgen.h"
+#include "gdscript_refactor.h"
 #endif
 
 #ifdef TESTS_ENABLED
@@ -160,10 +162,13 @@ void GDScript::_super_implicit_constructor(GDScript *p_script, GDScriptInstance 
 	}
 }
 
-GDScriptInstance *GDScript::_create_instance(const Variant **p_args, int p_argcount, Object *p_owner, Callable::CallError &r_error) {
+GDScriptInstance *GDScript::_create_instance(const Variant **p_args, int p_argcount, Object *p_owner, Callable::CallError &r_error, const Vector<ContainerTypeValidate>* p_type_args) {
 	/* STEP 1, CREATE */
 
 	GDScriptInstance *instance = memnew(GDScriptInstance);
+	if (p_type_args != nullptr) {
+		instance->type_args = *p_type_args;
+	}
 	instance->members.resize(member_indices.size());
 	instance->script = Ref<GDScript>(this);
 	instance->owner = p_owner;
@@ -181,10 +186,6 @@ GDScriptInstance *GDScript::_create_instance(const Variant **p_args, int p_argco
 		String error_text = Variant::get_call_error_text(instance->owner, "@implicit_new", nullptr, 0, r_error);
 		instance->script = Ref<GDScript>();
 		instance->owner->set_script_instance(nullptr);
-		{
-			MutexLock lock(GDScriptLanguage::singleton->mutex);
-			instances.remove(&instance->script_instance_list);
-		}
 		ERR_FAIL_V_MSG(nullptr, "Error constructing a GDScriptInstance: " + error_text);
 	}
 
@@ -199,10 +200,6 @@ GDScriptInstance *GDScript::_create_instance(const Variant **p_args, int p_argco
 			String error_text = Variant::get_call_error_text(instance->owner, "_init", p_args, p_argcount, r_error);
 			instance->script = Ref<GDScript>();
 			instance->owner->set_script_instance(nullptr);
-			{
-				MutexLock lock(GDScriptLanguage::singleton->mutex);
-				instances.remove(&instance->script_instance_list);
-			}
 			ERR_FAIL_V_MSG(nullptr, "Error constructing a GDScriptInstance: " + error_text);
 		}
 	}
@@ -221,6 +218,13 @@ Variant GDScript::_new(const Variant **p_args, int p_argcount, Callable::CallErr
 
 	if (_is_abstract) {
 		return "Can't instantiate an abstract class.";
+	}
+
+	Vector<ContainerTypeValidate> type_args;
+	if (generic_param_count > 0) {
+		if (!GDScriptPendingTypeArgs::get().take(SNAME("new"), generic_param_count, type_args)) {
+			ERR_FAIL_V_MSG(Variant(), vformat(R"(Cannot instantiate generic class "%s" without type arguments. Generic classes must be instantiated with a direct 'new()' call. Callables, call("new"), and reflection are not supported.)", get_global_name() != StringName() ? String(get_global_name()) : String(local_name)));
+		}
 	}
 
 	Ref<RefCounted> ref;
@@ -249,7 +253,7 @@ Variant GDScript::_new(const Variant **p_args, int p_argcount, Callable::CallErr
 		return "Can't inherit from a virtual class.";
 	}
 
-	GDScriptInstance *instance = _create_instance(p_args, p_argcount, owner, r_error);
+	GDScriptInstance *instance = _create_instance(p_args, p_argcount, owner, r_error, generic_param_count > 0 ? &type_args : nullptr);
 	if (!instance) {
 		if (ref.is_null()) {
 			memdelete(owner);
@@ -289,6 +293,23 @@ void GDScript::set_generic_type_args(const String& p_args) {
 String GDScript::get_generic_type_args() const {
 	return generic_type_args;
 }
+
+#ifdef TOOLS_ENABLED
+Dictionary GDScript::get_generic_chain_info() const {
+	PackedStringArray params;
+	for (const StringName& gp_name : generic_param_names) {
+		params.push_back(String(gp_name));
+	}
+	Dictionary base_args;
+	for (const KeyValue<StringName, StringName>& E : base_generic_args) {
+		base_args[String(E.key)] = String(E.value);
+	}
+	Dictionary info;
+	info["params"] = params;
+	info["base_args"] = base_args;
+	return info;
+}
+#endif // TOOLS_ENABLED
 
 StringName GDScript::get_instance_base_type() const {
 	if (native.is_valid()) {
@@ -487,6 +508,19 @@ void GDScript::_update_exports_values(HashMap<StringName, Variant> &values, List
 
 	if (base_cache.is_valid()) {
 		base_cache->_update_exports_values(values, propnames);
+
+		if (!inherited_export_overrides.is_empty()) {
+			for (PropertyInfo& pi : propnames) {
+				const PropertyInfo* specialised = inherited_export_overrides.getptr(pi.name);
+				if (specialised != nullptr) {
+					pi.type = specialised->type;
+					pi.hint = specialised->hint;
+					pi.hint_string = specialised->hint_string;
+					pi.class_name = specialised->class_name;
+					pi.usage = specialised->usage;
+				}
+			}
+		}
 	}
 }
 
@@ -570,6 +604,9 @@ bool GDScript::_update_exports(bool *r_err, bool p_recursive_call, PlaceHolderSc
 			_signals.clear();
 
 			members_cache.push_back(get_class_category());
+
+			inherited_export_overrides.clear();
+			GDScriptCompiler::collect_specialized_generic_exports(c, inherited_export_overrides);
 
 			for (const GDScriptParser::ClassNode::Member &member : c->members) {
 				switch (member.type) {
@@ -985,6 +1022,11 @@ Variant GDScript::callp(const StringName &p_method, const Variant **p_args, int 
 		return "Can't instantiate an abstract class.";
 	}
 
+	if (generic_param_count > 0 && p_method == SNAME("new")) {
+		r_error.error = Callable::CallError::CALL_ERROR_INVALID_METHOD;
+		return Variant();
+	}
+
 	if (native.is_valid()) {
 		return native->callp(p_method, p_args, p_argcount, r_error);
 	}
@@ -1115,7 +1157,15 @@ void GDScript::_bind_methods() {
 	///TODO: replace with gdtype when i can be assed to. the migration could be anytime soon, eh?
 	ClassDB::bind_method(D_METHOD("set_generic_type_args", "args"), &GDScript::set_generic_type_args);
 	ClassDB::bind_method(D_METHOD("get_generic_type_args"), &GDScript::get_generic_type_args);
+#ifdef TOOLS_ENABLED
+	ClassDB::bind_method(D_METHOD("get_generic_chain_info"), &GDScript::get_generic_chain_info);
+	ClassDB::bind_static_method("GDScript", D_METHOD("extract_function", "source", "path", "first_line", "last_line", "name"), &GDScriptRefactor::extract_function_dict);
+#endif // TOOLS_ENABLED
 	ClassDB::bind_vararg_method(METHOD_FLAGS_DEFAULT, "new", &GDScript::_new, MethodInfo("new"));
+#ifdef DEBUG_ENABLED
+	ClassDB::bind_method(D_METHOD("get_function_disassembly", "function"), &GDScript::get_function_disassembly);
+	ClassDB::bind_method(D_METHOD("get_disassembly"), &GDScript::get_disassembly);
+#endif
 }
 
 void GDScript::set_path_cache(const String &p_path) {
@@ -1439,13 +1489,14 @@ GDScript::UpdatableFuncPtr::UpdatableFuncPtr(GDScriptFunction *p_function) {
 }
 
 GDScript::UpdatableFuncPtr::~UpdatableFuncPtr() {
+	if (!list_element) {
+		return;
+	}
 	ERR_FAIL_NULL(script);
 
-	if (list_element) {
-		MutexLock script_lock(script->func_ptrs_to_update_mutex);
-		list_element->erase();
-		list_element = nullptr;
-	}
+	MutexLock script_lock(script->func_ptrs_to_update_mutex);
+	list_element->erase();
+	list_element = nullptr;
 }
 
 void GDScript::_recurse_replace_function_ptrs(const HashMap<GDScriptFunction *, GDScriptFunction *> &p_replacements) const {
@@ -1472,14 +1523,19 @@ void GDScript::clear() {
 	clearing = true;
 	ERR_FAIL_NULL_MSG(GDScriptLanguage::singleton, vformat("GDScript bug (please report): GDScript '%s' was not cleared before language shutdown.", fully_qualified_name));
 
-	RBSet<GDScriptFunction *> functions_to_clear;
-
 	{
+		// GDScriptLambdaSelfCallable doesn't keep the script alive, so it could outlive it.
+		// Detach it so its destructor doesn't access this script after free.
 		MutexLock lock(func_ptrs_to_update_mutex);
 		for (UpdatableFuncPtr *updatable : func_ptrs_to_update) {
 			updatable->ptr = nullptr;
+			updatable->list_element = nullptr;
+			updatable->script = nullptr;
 		}
+		func_ptrs_to_update.clear();
 	}
+
+	RBSet<GDScriptFunction *> functions_to_clear;
 
 	for (const KeyValue<StringName, GDScriptFunction *> &E : member_functions) {
 		functions_to_clear.insert(E.value);
@@ -2706,6 +2762,7 @@ void GDScriptLanguage::reload_scripts(const Array &p_scripts) {
 		}
 	}
 
+	AttachRules::revalidate_all();
 #endif // DEBUG_ENABLED
 }
 
@@ -3019,6 +3076,34 @@ GDScriptFunction* GDScriptLanguage::get_native_impl_method(Variant::Type p_type,
 	return impl_table.find(RuntimeImplTable::Key::builtin(p_type), p_method_name);
 }
 
+int GDScriptLanguage::get_or_add_enum_id(const StringName& p_enum_key) {
+	if (p_enum_key == StringName()) {
+		return 0;
+	}
+
+	MutexLock lock(mutex);
+	HashMap<StringName, int>::Iterator E = interned_enum_ids.find(p_enum_key);
+	if (E) { return E->value; }
+
+	if (interned_enum_names.is_empty()) {
+		interned_enum_names.push_back(StringName());
+	}
+
+	ERR_FAIL_COND_V_MSG(interned_enum_names.size() >= INT16_MAX, 0, "What the flying fuck are you doing making more than 65535 enums bro :sob:");
+	const int cock = interned_enum_names.size();
+	interned_enum_names.push_back(p_enum_key);
+	interned_enum_ids[p_enum_key] = cock;
+	return cock;
+}
+
+StringName GDScriptLanguage::get_enum_name_from_id(int p_id) const {
+	MutexLock lock(mutex);
+	if (p_id <= 0 || p_id >= interned_enum_names.size()) {
+		return StringName();
+	}
+	return interned_enum_names[p_id];
+}
+
 void GDScriptLanguage::register_enum_impl_method(const StringName& p_enum_key, const StringName& p_method_name, GDScriptFunction* p_function) {
 	MutexLock lock(mutex);
 	impl_table.register_method(RuntimeImplTable::Key::enum_type(p_enum_key), p_method_name, p_function);
@@ -3122,6 +3207,7 @@ GDScriptLanguage::GDScriptLanguage() {
 	track_locals = track_locals || EngineDebugger::is_active();
 
 	GLOBAL_DEF("debug/gdscript/warnings/enable", true);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "reginleif/editor/scope_style", PROPERTY_HINT_ENUM, "Indentation,Braces"), 0);
 
 	GLOBAL_DEF(PropertyInfo(Variant::DICTIONARY,
 					   "debug/gdscript/warnings/directory_rules",

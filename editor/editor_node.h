@@ -889,6 +889,8 @@ public:
 	void set_edited_scene_root(Node *p_scene, bool p_auto_add);
 	Node *get_edited_scene() { return editor_data.get_edited_scene_root(); }
 
+	void soft_reload_edited_scene();
+
 	String get_preview_locale() const;
 	bool is_pseudolocalization_enabled() const;
 	void set_preview_locale(const String &p_locale, bool p_pseudolocalization);
@@ -997,6 +999,9 @@ public:
 
 	void show_save_accept(const String &p_text, const String &p_ok_text = TTRC("OK"));
 	void show_warning(const String &p_text, const String &p_title = TTRC("Warning!"));
+
+	void collect_contract_errors(Vector<String>& r_errors);
+	bool validate_contracts_for_run();
 
 	void _copy_warning(const String &p_str);
 

@@ -47,6 +47,7 @@ STATIC_ASSERT_INCOMPLETE_TYPE(class, Engine);
 #include "core/object/script_language.h"
 #include "core/string/print_string.h"
 #include "scene/animation/tween.h"
+#include "scene/main/composer.h"
 #include "scene/main/instance_placeholder.h"
 #include "scene/main/multiplayer_api.h"
 #include "scene/main/scene_tree.h"
@@ -61,6 +62,7 @@ STATIC_ASSERT_INCOMPLETE_TYPE(class, Engine);
 
 #ifdef DEBUG_ENABLED
 SafeNumeric<uint64_t> Node::total_node_count{ 0 };
+Node::AttachValidator Node::attach_validator = nullptr;
 #endif
 
 thread_local Node *Node::current_process_thread_group = nullptr;
@@ -352,6 +354,15 @@ void Node::_propagate_enter_tree() {
 	if (!data.viewport && data.parent) {
 		data.viewport = data.parent->data.viewport;
 	}
+
+#ifdef DEBUG_ENABLED
+	if (attach_validator != nullptr && data.parent != nullptr) {
+		String attach_error;
+		if (!attach_validator(this, data.parent, attach_error)) {
+			Composer::fail_contract(attach_error);
+		}
+	}
+#endif
 
 	for (KeyValue<StringName, GroupData> &E : data.grouped) {
 		E.value.group = data.tree->add_to_group(E.key, this);
@@ -1719,6 +1730,16 @@ void Node::add_child(RequiredParam<Node> p_child, bool p_force_readable_name, In
 	ERR_FAIL_COND_MSG(child->is_ancestor_of(this), vformat("Can't add child '%s' to '%s' as it would result in a cyclic dependency since '%s' is already a parent of '%s'.", child->get_name(), get_name(), child->get_name(), get_name()));
 #endif
 	ERR_FAIL_COND_MSG(data.blocked > 0, "Parent node is busy setting up children, `add_child()` failed. Consider using `add_child.call_deferred(child)` instead.");
+
+#ifdef DEBUG_ENABLED
+	if (attach_validator != nullptr) {
+		String attach_error;
+		if (!attach_validator(child, this, attach_error)) {
+			Composer::fail_contract(attach_error);
+			ERR_FAIL_MSG(attach_error);
+		}
+	}
+#endif
 
 	_validate_child_name(child, p_force_readable_name);
 
@@ -3293,7 +3314,7 @@ static void find_owned_by(Node *p_by, Node *p_node, List<Node *> *p_owned) {
 	}
 }
 
-void Node::replace_by(RequiredParam<Node> p_node, bool p_keep_groups, bool p_keep_owned_children) {
+void Node::replace_by(RequiredParam<Node> p_node, bool p_keep_groups) {
 	ERR_THREAD_GUARD
 	EXTRACT_PARAM_OR_FAIL(node, p_node);
 	ERR_FAIL_COND(node->data.parent);
@@ -3333,14 +3354,8 @@ void Node::replace_by(RequiredParam<Node> p_node, bool p_keep_groups, bool p_kee
 	emit_signal(SNAME("replacing_by"), node);
 
 	// Move non-internal children to `p_node`.
-	int idx = 0;
-	while (idx < get_child_count(false)) {
-		Node *child = get_child(idx);
-		if (!p_keep_owned_children && child->get_owner() == this) {
-			idx++;
-			continue;
-		}
-
+	while (get_child_count(false)) {
+		Node *child = get_child(0, false);
 		remove_child(child);
 		Node *child_owner = child->get_owner() == this ? node : child->get_owner();
 		child->set_owner(nullptr);
@@ -3349,23 +3364,14 @@ void Node::replace_by(RequiredParam<Node> p_node, bool p_keep_groups, bool p_kee
 	}
 
 	node->set_owner(owner);
-
-	if (p_keep_owned_children) {
-		for (Node *E : owned) {
-			if (E->data.owner != node) {
-				E->set_owner(node);
-			}
+	for (Node *E : owned) {
+		if (E->data.owner != node) {
+			E->set_owner(node);
 		}
 	}
 
 	for (Node *E : owned_by_owner) {
 		if (E->data.owner != owner) {
-			if (!p_keep_owned_children && E->data.parent->data.owner == this) {
-				// Move external nodes that were added as grandchildren.
-				E->data.parent->remove_child(E);
-				node->add_child(E);
-			}
-
 			E->set_owner(owner);
 		}
 	}
@@ -3968,7 +3974,7 @@ void Node::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("create_tween"), &Node::create_tween);
 
 	ClassDB::bind_method(D_METHOD("duplicate", "flags"), &Node::duplicate, DEFVAL(DUPLICATE_DEFAULT));
-	ClassDB::bind_method(D_METHOD("replace_by", "node", "keep_groups", "keep_owned_children"), &Node::replace_by, DEFVAL(false), DEFVAL(true));
+	ClassDB::bind_method(D_METHOD("replace_by", "node", "keep_groups"), &Node::replace_by, DEFVAL(false));
 
 	ClassDB::bind_method(D_METHOD("set_scene_instance_load_placeholder", "load_placeholder"), &Node::set_scene_instance_load_placeholder);
 	ClassDB::bind_method(D_METHOD("get_scene_instance_load_placeholder"), &Node::get_scene_instance_load_placeholder);
